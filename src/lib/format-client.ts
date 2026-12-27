@@ -12,6 +12,23 @@ export function formatBytes(bytes: number | null): string {
   return `${value >= 10 || unitIndex === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unitIndex]}`;
 }
 
+export function formatSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 KB/s';
+  if (bytesPerSec >= 1024 * 1024) {
+    return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+  }
+  return `${Math.round(bytesPerSec / 1024)} KB/s`;
+}
+
+export function formatEta(seconds: number | null): string | null {
+  if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const total = Math.ceil(seconds);
+  if (total < 60) return `약 ${total}초 남음`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return s > 0 ? `약 ${m}분 ${s}초 남음` : `약 ${m}분 남음`;
+}
+
 export function formatDuration(seconds: number | null): string | null {
   if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return null;
   const total = Math.round(seconds);
@@ -30,6 +47,20 @@ export function formatBandwidth(bps: number | null): string | null {
     return `${(bps / 1_000_000).toFixed(1)} Mbps`;
   }
   return `${Math.round(bps / 1000)} kbps`;
+}
+
+export function formatRelativeDate(iso: string): string {
+  try {
+    const date = new Date(iso);
+    const diffMin = Math.floor((Date.now() - date.getTime()) / 60000);
+    if (diffMin < 1) return '방금 전';
+    if (diffMin < 60) return `${diffMin}분 전`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr}시간 전`;
+    return `${date.getMonth() + 1}/${date.getDate()}`;
+  } catch {
+    return '';
+  }
 }
 
 export function getSourceLabel(source: VideoSource): string {
@@ -61,4 +92,33 @@ export function getHostname(url: string): string {
   } catch {
     return url;
   }
+}
+
+function shellEscapeDouble(value: string): string {
+  return value.replace(/(["\\$`])/g, '\\$1');
+}
+
+export function buildFfmpegCommand(url: string, referer: string, filename: string): string {
+  const safeBase = filename.replace(/\.(m3u8|ts|mp4|webm|mov|m4v)$/i, '') || 'video';
+  const outFile = `${safeBase}.mp4`;
+  let origin = '';
+  try {
+    origin = new URL(referer).origin;
+  } catch {
+    origin = '';
+  }
+  const headerLines = origin
+    ? `Referer: ${referer}\\r\\nOrigin: ${origin}\\r\\n`
+    : `Referer: ${referer}\\r\\n`;
+  return `ffmpeg -headers "${shellEscapeDouble(headerLines)}" -i "${shellEscapeDouble(url)}" -c copy "${shellEscapeDouble(outFile)}"`;
+}
+
+export function buildYtDlpCommand(url: string, referer: string, filename: string): string {
+  const safeBase = filename.replace(/\.(m3u8|ts|mp4|webm|mov|m4v)$/i, '') || 'video';
+  return `yt-dlp --add-header "Referer:${shellEscapeDouble(referer)}" -o "${shellEscapeDouble(safeBase)}.%(ext)s" "${shellEscapeDouble(url)}"`;
+}
+
+export function extractFirstUrlFromText(text: string): string | null {
+  const match = text.match(/https?:\/\/[^\s"'<>]+/i);
+  return match ? match[0] : null;
 }

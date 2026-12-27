@@ -3,6 +3,23 @@ export interface HlsProgress {
   total: number;
   bytes: number;
   mode: 'direct' | 'proxy';
+  stage: 'downloading' | 'remuxing';
+  bytesPerSec: number;
+  etaSeconds: number | null;
+}
+
+export interface LargeDownloadInfo {
+  segmentCount: number;
+  estimatedBytes: number | null;
+  totalDurationSec: number | null;
+}
+
+export interface HlsDownloadResult {
+  filename: string;
+  bytes: number;
+  segmentCount: number;
+  mode: 'direct' | 'proxy';
+  remuxedToMp4: boolean;
 }
 
 function buildProxyUrl(url: string, referer: string): string {
@@ -14,16 +31,102 @@ function resolveSegmentUrl(line: string, baseUrl: string): string {
   return new URL(line.trim(), baseUrl).toString();
 }
 
+function parseTotalDuration(lines: string[]): number | null {
+  let total = 0;
+  let found = false;
+  for (const line of lines) {
+    if (line.startsWith('#EXTINF:')) {
+      const val = parseFloat(line.slice('#EXTINF:'.length));
+      if (Number.isFinite(val) && val > 0) {
+        total += val;
+        found = true;
+      }
+    }
+  }
+  return found ? total : null;
+}
+
+async function transmuxTsToMp4(buffers: ArrayBuffer[]): Promise<Blob | null> {
+  try {
+    const muxModule = await import('mux.js');
+    const mp4 = muxModule.mp4 ?? muxModule.default?.mp4;
+    if (!mp4?.Transmuxer) return null;
+
+    const transmuxer = new mp4.Transmuxer({
+      keepOriginalTimestamps: false,
+      remux: true,
+    });
+
+    const parts: BlobPart[] = [];
+    let initAdded = false;
+
+    transmuxer.on('data', (segment) => {
+      if (!initAdded && segment.initSegment && segment.initSegment.byteLength > 0) {
+        parts.push(new Uint8Array(segment.initSegment));
+        initAdded = true;
+      }
+      if (segment.data && segment.data.byteLength > 0) {
+        parts.push(new Uint8Array(segment.data));
+      }
+    });
+
+    for (const buf of buffers) {
+      transmuxer.push(new Uint8Array(buf));
+    }
+    transmuxer.flush();
+
+    if (parts.length === 0) return null;
+    return new Blob(parts, { type: 'video/mp4' });
+  } catch {
+    return null;
+  }
+}
+
 export async function downloadHlsStream(options: {
   playlistUrl: string;
   referer: string;
   filename: string;
+  bandwidth?: number | null;
+  remuxToMp4?: boolean;
+  directOnly?: boolean;
   signal?: AbortSignal;
+  onProxyRequired?: () => Promise<boolean>;
+  onLargeDownload?: (info: LargeDownloadInfo) => Promise<boolean>;
   onProgress?: (progress: HlsProgress) => void;
-}): Promise<{ filename: string; bytes: number; segmentCount: number; mode: 'direct' | 'proxy' }> {
-  const { playlistUrl, referer, filename, signal, onProgress } = options;
+}): Promise<HlsDownloadResult> {
+  const {
+    playlistUrl,
+    referer,
+    filename,
+    bandwidth = null,
+    remuxToMp4 = true,
+    directOnly = false,
+    signal,
+    onProxyRequired,
+    onLargeDownload,
+    onProgress,
+  } = options;
 
   let mode: 'direct' | 'proxy' = 'direct';
+  let proxyConfirmed = !directOnly;
+
+  const switchToProxy = async (): Promise<void> => {
+    if (mode === 'proxy') return;
+    if (directOnly && !proxyConfirmed) {
+      if (onProxyRequired) {
+        const ok = await onProxyRequired();
+        if (!ok) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        proxyConfirmed = true;
+      } else {
+        throw new Error(
+          '직접 다운로드 전용 모드가 켜져 있어 프록시 폴백을 중단했습니다. 설정에서 프록시를 허용해 주세요.'
+        );
+      }
+    }
+    mode = 'proxy';
+  };
 
   const smartFetch = async (url: string): Promise<Response> => {
     if (signal?.aborted) {
@@ -36,14 +139,12 @@ export async function downloadHlsStream(options: {
         if (directRes.ok) {
           return directRes;
         }
-        // If CDN requires Referer/Origin (e.g. 403/401), switch to proxy
-        mode = 'proxy';
+        await switchToProxy();
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') {
           throw err;
         }
-        // Likely CORS block or network restriction; switch to proxy for all remaining requests
-        mode = 'proxy';
+        await switchToProxy();
       }
     }
 
@@ -64,6 +165,8 @@ export async function downloadHlsStream(options: {
   if (!playlistText.includes('#EXTM3U')) {
     throw new Error('유효한 HLS(.m3u8) 플레이리스트가 아닙니다.');
   }
+
+  let selectedBandwidth = bandwidth;
 
   // If this is a master playlist, pick the highest-bandwidth variant automatically
   if (playlistText.includes('#EXT-X-STREAM-INF')) {
@@ -86,6 +189,9 @@ export async function downloadHlsStream(options: {
       throw new Error('HLS 마스터 플레이리스트에서 스트림을 찾을 수 없습니다.');
     }
 
+    if (bestBandwidth > 0) {
+      selectedBandwidth = bestBandwidth;
+    }
     currentPlaylistUrl = bestUrl;
     playlistText = await fetchText(currentPlaylistUrl);
   }
@@ -96,6 +202,7 @@ export async function downloadHlsStream(options: {
   }
 
   const lines = playlistText.split(/\r?\n/).map((l) => l.trim());
+  const totalDurationSec = parseTotalDuration(lines);
   const segments: string[] = [];
   let initSegmentUrl: string | null = null;
   let isFmp4 = false;
@@ -120,23 +227,71 @@ export async function downloadHlsStream(options: {
 
   const allUrls = initSegmentUrl ? [initSegmentUrl, ...segments] : segments;
   const buffers: ArrayBuffer[] = new Array(allUrls.length);
-  let completed = 0;
-  let totalBytes = 0;
-  let nextIndex = 0;
-  const concurrency = Math.min(4, allUrls.length);
+  const startedAt = performance.now();
 
-  // Probe the first segment sequentially to decide direct vs proxy once
-  // before launching concurrent workers.
+  // Probe the first segment sequentially to decide direct vs proxy and estimate total size
   const firstRes = await smartFetch(allUrls[0]);
   if (!firstRes.ok) {
     throw new Error(`세그먼트 #1 다운로드 실패 (HTTP ${firstRes.status})`);
   }
   const firstBuf = await firstRes.arrayBuffer();
   buffers[0] = firstBuf;
-  completed = 1;
-  totalBytes = firstBuf.byteLength;
-  nextIndex = 1;
-  onProgress?.({ completed, total: allUrls.length, bytes: totalBytes, mode });
+
+  const estimatedFromBandwidth =
+    totalDurationSec && selectedBandwidth
+      ? Math.round((totalDurationSec * selectedBandwidth) / 8)
+      : null;
+  const estimatedFromFirstSeg =
+    !initSegmentUrl && firstBuf.byteLength > 0
+      ? firstBuf.byteLength * allUrls.length
+      : null;
+  const estimatedBytes = estimatedFromBandwidth ?? estimatedFromFirstSeg;
+
+  const LARGE_BYTES_THRESHOLD = 300 * 1024 * 1024; // 300 MB
+  const LARGE_SEGMENT_THRESHOLD = 200;
+
+  if (
+    onLargeDownload &&
+    ((estimatedBytes !== null && estimatedBytes >= LARGE_BYTES_THRESHOLD) ||
+      allUrls.length >= LARGE_SEGMENT_THRESHOLD)
+  ) {
+    const proceed = await onLargeDownload({
+      segmentCount: allUrls.length,
+      estimatedBytes,
+      totalDurationSec,
+    });
+    if (!proceed) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+  }
+
+  let completed = 1;
+  let totalBytes = firstBuf.byteLength;
+  let nextIndex = 1;
+  const concurrency = Math.min(4, allUrls.length);
+
+  const emitProgress = (stage: 'downloading' | 'remuxing') => {
+    const elapsedSec = Math.max(0.2, (performance.now() - startedAt) / 1000);
+    const bytesPerSec = totalBytes / elapsedSec;
+    const remainingSegs = Math.max(0, allUrls.length - completed);
+    const segsPerSec = completed / elapsedSec;
+    const etaSeconds =
+      stage === 'downloading' && segsPerSec > 0 && remainingSegs > 0
+        ? remainingSegs / segsPerSec
+        : null;
+
+    onProgress?.({
+      completed,
+      total: allUrls.length,
+      bytes: totalBytes,
+      mode,
+      stage,
+      bytesPerSec,
+      etaSeconds,
+    });
+  };
+
+  emitProgress('downloading');
 
   async function worker() {
     while (true) {
@@ -155,7 +310,7 @@ export async function downloadHlsStream(options: {
       buffers[idx] = buf;
       completed += 1;
       totalBytes += buf.byteLength;
-      onProgress?.({ completed, total: allUrls.length, bytes: totalBytes, mode });
+      emitProgress('downloading');
     }
   }
 
@@ -163,13 +318,32 @@ export async function downloadHlsStream(options: {
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
   }
 
-  const baseName = filename.replace(/\.(m3u8|ts|mp4)$/i, '') || 'video';
-  const finalExt = isFmp4 ? 'mp4' : 'ts';
-  const finalFilename = `${baseName}.${finalExt}`;
-  const mimeType = isFmp4 ? 'video/mp4' : 'video/mp2t';
+  const baseName = filename.replace(/\.(m3u8|ts|mp4|webm|mov|m4v)$/i, '') || 'video';
+  let finalBlob: Blob;
+  let finalExt: 'mp4' | 'ts';
+  let remuxedToMp4 = false;
 
-  const blob = new Blob(buffers, { type: mimeType });
-  const objectUrl = URL.createObjectURL(blob);
+  if (isFmp4) {
+    finalBlob = new Blob(buffers, { type: 'video/mp4' });
+    finalExt = 'mp4';
+  } else if (remuxToMp4) {
+    emitProgress('remuxing');
+    const mp4Blob = await transmuxTsToMp4(buffers);
+    if (mp4Blob && mp4Blob.size > 0) {
+      finalBlob = mp4Blob;
+      finalExt = 'mp4';
+      remuxedToMp4 = true;
+    } else {
+      finalBlob = new Blob(buffers, { type: 'video/mp2t' });
+      finalExt = 'ts';
+    }
+  } else {
+    finalBlob = new Blob(buffers, { type: 'video/mp2t' });
+    finalExt = 'ts';
+  }
+
+  const finalFilename = `${baseName}.${finalExt}`;
+  const objectUrl = URL.createObjectURL(finalBlob);
   const anchor = document.createElement('a');
   anchor.href = objectUrl;
   anchor.download = finalFilename;
@@ -178,5 +352,11 @@ export async function downloadHlsStream(options: {
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
 
-  return { filename: finalFilename, bytes: totalBytes, segmentCount: allUrls.length, mode };
+  return {
+    filename: finalFilename,
+    bytes: finalBlob.size,
+    segmentCount: allUrls.length,
+    mode,
+    remuxedToMp4,
+  };
 }
