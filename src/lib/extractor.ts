@@ -369,8 +369,18 @@ async function probeMediaMetadata(
   }
 }
 
+function isBotChallengeResponse(response: Response, bodyPreview?: string): boolean {
+  const cfMitigated = response.headers.get('cf-mitigated')?.toLowerCase();
+  if (cfMitigated === 'challenge') return true;
+  if (!bodyPreview) return false;
+  return /cf-browser-verification|challenges\.cloudflare\.com|__cf_chl_|just a moment\.\.\.|attention required!\s*\|\s*cloudflare|g-recaptcha|hcaptcha/i.test(
+    bodyPreview
+  );
+}
+
 export async function extractVideosFromUrl(rawUrl: string): Promise<ExtractResponse> {
   const safeUrl = await assertSafeRemoteUrl(rawUrl);
+  safeUrl.hash = '';
   const pageUrl = safeUrl.toString();
   const warnings: string[] = [];
 
@@ -387,7 +397,15 @@ export async function extractVideosFromUrl(rawUrl: string): Promise<ExtractRespo
     REQUEST_TIMEOUT_MS
   );
 
+  if (isBotChallengeResponse(response)) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(
+      '이 웹사이트는 봇 차단 보안 확인(Cloudflare 등)을 요구하여 서버에서 자동으로 분석할 수 없습니다. 브라우저에서 직접 접근한 뒤 개발자 도구(Network 탭)에서 확인한 .m3u8 또는 .mp4 주소를 입력해 보세요.'
+    );
+  }
+
   if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
     throw new Error(`웹사이트에 접근할 수 없습니다 (HTTP ${response.status}).`);
   }
 
@@ -483,6 +501,13 @@ export async function extractVideosFromUrl(rawUrl: string): Promise<ExtractRespo
 
   const decoder = new TextDecoder('utf-8', { fatal: false });
   const html = decoder.decode(Buffer.concat(chunks));
+
+  if (isBotChallengeResponse(response, html.slice(0, 10_000))) {
+    throw new Error(
+      '이 웹사이트는 봇 차단 보안 확인(Cloudflare 등)을 요구하여 서버에서 자동으로 분석할 수 없습니다. 브라우저에서 직접 접근한 뒤 개발자 도구(Network 탭)에서 확인한 .m3u8 또는 .mp4 주소를 입력해 보세요.'
+    );
+  }
+
   const $ = cheerio.load(html);
 
   const baseHref = $('base[href]').first().attr('href');
