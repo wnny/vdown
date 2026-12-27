@@ -508,19 +508,49 @@ export async function extractVideosFromUrl(rawUrl: string): Promise<ExtractRespo
     );
   }
 
+  return extractVideosFromHtml(html, finalUrl, warnings);
+}
+
+export async function extractVideosFromHtml(
+  html: string,
+  baseUrl?: string,
+  initialWarnings: string[] = []
+): Promise<ExtractResponse> {
+  const warnings = [...initialWarnings];
+  const fallbackOrigin = 'https://example.invalid';
+  let finalUrl = fallbackOrigin;
+  let parsedFinal: URL | null = null;
+
+  if (baseUrl && baseUrl.trim()) {
+    try {
+      const normalized = new URL(
+        /^https?:\/\//i.test(baseUrl.trim()) ? baseUrl.trim() : `https://${baseUrl.trim()}`
+      );
+      if (normalized.protocol === 'http:' || normalized.protocol === 'https:') {
+        normalized.hash = '';
+        finalUrl = normalized.toString();
+        parsedFinal = normalized;
+      }
+    } catch {
+      warnings.push('기준 URL 형식이 올바르지 않아 절대 경로 동영상만 추출합니다.');
+    }
+  }
+
   const $ = cheerio.load(html);
 
   const baseHref = $('base[href]').first().attr('href');
   const effectiveBaseUrl = resolveUrl(baseHref, finalUrl) || finalUrl;
-  const parsedFinal = new URL(finalUrl);
 
   const pageTitle =
     $('meta[property="og:title"]').attr('content')?.trim() ||
     $('title').first().text().trim() ||
-    parsedFinal.hostname;
+    parsedFinal?.hostname ||
+    '붙여넣은 HTML 분석 결과';
 
   const siteName =
-    $('meta[property="og:site_name"]').attr('content')?.trim() || parsedFinal.hostname;
+    $('meta[property="og:site_name"]').attr('content')?.trim() ||
+    parsedFinal?.hostname ||
+    'HTML 소스';
 
   const pageThumbnail =
     resolveUrl($('meta[property="og:image"]').attr('content'), effectiveBaseUrl) ||
@@ -530,7 +560,7 @@ export async function extractVideosFromUrl(rawUrl: string): Promise<ExtractRespo
   const favicon =
     resolveUrl($('link[rel="icon"]').attr('href'), effectiveBaseUrl) ||
     resolveUrl($('link[rel="shortcut icon"]').attr('href'), effectiveBaseUrl) ||
-    `${parsedFinal.origin}/favicon.ico`;
+    (parsedFinal ? `${parsedFinal.origin}/favicon.ico` : null);
 
   const candidates: CandidateVideo[] = [];
   const embeds: EmbedItem[] = [];
@@ -676,7 +706,7 @@ export async function extractVideosFromUrl(rawUrl: string): Promise<ExtractRespo
     }
   });
 
-  // 7) Inline <script> URL scanner (catches __NEXT_DATA__, hydration JSON, HLS manifests)
+  // 7) Inline <script> and raw text URL scanner (catches __NEXT_DATA__, hydration JSON, HLS manifests, pasted lists)
   $('script').each((_, el) => {
     const text = $(el).text();
     if (!text || text.length < 10) return;
@@ -685,7 +715,7 @@ export async function extractVideosFromUrl(rawUrl: string): Promise<ExtractRespo
     if (!matches) return;
     for (const match of matches) {
       const url = resolveUrl(match, effectiveBaseUrl);
-      if (url && isLikelyVideoAsset(url)) {
+      if (url && !url.startsWith(fallbackOrigin) && isLikelyVideoAsset(url)) {
         candidates.push({
           url,
           title: pageTitle,
@@ -695,6 +725,22 @@ export async function extractVideosFromUrl(rawUrl: string): Promise<ExtractRespo
       }
     }
   });
+
+  const rawUnescaped = html.replace(/\\u002F/gi, '/').replace(/\\u0026/gi, '&').replace(/\\\//g, '/');
+  const rawMatches = rawUnescaped.match(VIDEO_EXT_REGEX);
+  if (rawMatches) {
+    for (const match of rawMatches) {
+      const url = resolveUrl(match, effectiveBaseUrl);
+      if (url && !url.startsWith(fallbackOrigin) && isLikelyVideoAsset(url)) {
+        candidates.push({
+          url,
+          title: pageTitle,
+          source: 'script',
+          poster: pageThumbnail,
+        });
+      }
+    }
+  }
 
   // 8) Embedded <iframe> players
   $('iframe[src]').each((_, el) => {

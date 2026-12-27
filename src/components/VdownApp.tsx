@@ -1,12 +1,21 @@
 'use client';
 
-import React, { useCallback, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   AlertCircle,
   AlertTriangle,
   ArrowDownToLine,
+  Bookmark,
   Check,
   ClipboardPaste,
+  Code2,
   Copy,
   ExternalLink,
   Film,
@@ -37,6 +46,7 @@ interface HistoryEntry {
   title: string;
 }
 
+type InputMode = 'url' | 'html';
 type FilterMode = 'all' | 'direct' | 'hls';
 
 let cachedRawHistory: string | null | undefined;
@@ -78,8 +88,17 @@ function getServerHistorySnapshot(): HistoryEntry[] {
   return EMPTY_HISTORY;
 }
 
+function buildBookmarkletCode(origin: string): string {
+  const safeOrigin = origin.replace(/\/+$/, '');
+  const script = `(()=>{const u=new Set(),re=/\\.(m3u8|mp4|webm|mov|m4v)(\\?|$)/i;document.querySelectorAll('video,video source,a[href]').forEach(el=>{const s=el.currentSrc||el.src||el.href;if(s&&/^https?:/i.test(s)&&re.test(s))u.add(s)});performance.getEntriesByType('resource').forEach(e=>{if(e.name&&/^https?:/i.test(e.name)&&re.test(e.name))u.add(e.name)});const list=[...u];if(!list.length){alert('현재 페이지에서 로드된 동영상(.m3u8/.mp4)을 찾지 못했습니다.');return}const pick=list.length===1?list[0]:prompt('vdown으로 보낼 영상 URL을 선택/복사하세요 (총 '+list.length+'개):\\n\\n'+list.map((v,i)=>(i+1)+'. '+v).join('\\n'),list[0]);if(pick&&/^https?:/i.test(pick.trim())){window.open('${safeOrigin}/?url='+encodeURIComponent(pick.trim()),'_blank','noopener')}})()`;
+  return `javascript:${encodeURIComponent(script)}`;
+}
+
 export default function VdownApp() {
+  const [inputMode, setInputMode] = useState<InputMode>('url');
   const [urlInput, setUrlInput] = useState('');
+  const [htmlInput, setHtmlInput] = useState('');
+  const [baseUrlInput, setBaseUrlInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ExtractResponse | null>(null);
@@ -90,12 +109,23 @@ export default function VdownApp() {
     getServerHistorySnapshot
   );
   const [previewVideo, setPreviewVideo] = useState<VideoItem | null>(null);
+  const [showBookmarklet, setShowBookmarklet] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedBookmarklet, setCopiedBookmarklet] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [hlsStates, setHlsStates] = useState<Record<string, HlsProgress | 'error' | null>>({});
 
   const hlsAbortRefs = useRef<Record<string, AbortController>>({});
   const toastTimerRef = useRef<number | null>(null);
+  const initialQueryHandledRef = useRef(false);
+
+  const origin = useSyncExternalStore(
+    () => () => undefined,
+    () => window.location.origin,
+    () => 'https://vdown.vercel.app'
+  );
+
+  const bookmarkletHref = useMemo(() => buildBookmarkletCode(origin), [origin]);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -132,7 +162,7 @@ export default function VdownApp() {
     }
   }, []);
 
-  const runExtract = useCallback(
+  const runExtractUrl = useCallback(
     async (targetUrl: string) => {
       const trimmed = targetUrl.trim();
       if (!trimmed) {
@@ -172,12 +202,68 @@ export default function VdownApp() {
     [saveHistory]
   );
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const runExtractHtml = useCallback(async () => {
+    const trimmed = htmlInput.trim();
+    if (!trimmed) {
+      setError('분석할 HTML 소스 또는 미디어 URL이 포함된 텍스트를 붙여넣어 주세요.');
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    setFilter('all');
+
+    try {
+      const res = await fetch('/api/extract', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          html: trimmed,
+          baseUrl: baseUrlInput.trim() || undefined,
+        }),
+      });
+
+      const data = (await res.json()) as ExtractResponse & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'HTML을 분석하는 중 오류가 발생했습니다.');
+      }
+
+      setResult(data);
+    } catch (err) {
+      setResult(null);
+      setError(err instanceof Error ? err.message : 'HTML 분석에 실패했습니다.');
+    } finally {
+      setLoading(false);
+    }
+  }, [htmlInput, baseUrlInput]);
+
+  // Auto-extract if opened via bookmarklet (?url=...)
+  useEffect(() => {
+    if (initialQueryHandledRef.current) return;
+    initialQueryHandledRef.current = true;
+    const params = new URLSearchParams(window.location.search);
+    const initialUrl = params.get('url');
+    if (initialUrl && initialUrl.trim()) {
+      const timer = window.setTimeout(() => {
+        setInputMode('url');
+        setUrlInput(initialUrl.trim());
+        void runExtractUrl(initialUrl.trim());
+      }, 0);
+      return () => window.clearTimeout(timer);
+    }
+  }, [runExtractUrl]);
+
+  const handleUrlSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    void runExtract(urlInput);
+    void runExtractUrl(urlInput);
   };
 
-  const handlePaste = async () => {
+  const handleHtmlSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void runExtractHtml();
+  };
+
+  const handlePasteUrl = async () => {
     try {
       const text = await navigator.clipboard.readText();
       if (text.trim()) {
@@ -202,11 +288,25 @@ export default function VdownApp() {
     }
   };
 
+  const handleCopyBookmarklet = async () => {
+    try {
+      await navigator.clipboard.writeText(bookmarkletHref);
+      setCopiedBookmarklet(true);
+      showToast('북마클릿 코드를 복사했습니다.');
+      window.setTimeout(() => setCopiedBookmarklet(false), 2000);
+    } catch {
+      showToast('북마클릿 복사에 실패했습니다.');
+    }
+  };
+
   const handleDirectDownload = (video: VideoItem) => {
     const params = new URLSearchParams({
       url: video.url,
       filename: video.filename,
-      referer: result?.pageUrl || video.url,
+      referer:
+        result?.pageUrl && result.pageUrl !== 'https://example.invalid'
+          ? result.pageUrl
+          : video.url,
     });
     const downloadUrl = `/api/download?${params.toString()}`;
     const anchor = document.createElement('a');
@@ -219,7 +319,6 @@ export default function VdownApp() {
   };
 
   const handleHlsDownload = async (video: VideoItem) => {
-    // Cancel if already running
     if (hlsAbortRefs.current[video.id]) {
       hlsAbortRefs.current[video.id].abort();
       delete hlsAbortRefs.current[video.id];
@@ -238,7 +337,10 @@ export default function VdownApp() {
     try {
       const done = await downloadHlsStream({
         playlistUrl: video.url,
-        referer: result?.pageUrl || video.url,
+        referer:
+          result?.pageUrl && result.pageUrl !== 'https://example.invalid'
+            ? result.pageUrl
+            : video.url,
         filename: video.filename,
         signal: controller.signal,
         onProgress: (progress) => {
@@ -278,12 +380,16 @@ export default function VdownApp() {
     if (!previewVideo) return '';
     const params = new URLSearchParams({
       url: previewVideo.url,
-      referer: result?.pageUrl || previewVideo.url,
+      referer:
+        result?.pageUrl && result.pageUrl !== 'https://example.invalid'
+          ? result.pageUrl
+          : previewVideo.url,
     });
     return `/api/proxy?${params.toString()}`;
   }, [previewVideo, result]);
 
   const isCompact = Boolean(result || loading);
+  const hasRealPageUrl = Boolean(result && result.pageUrl !== 'https://example.invalid');
 
   return (
     <div className="app-shell">
@@ -296,6 +402,7 @@ export default function VdownApp() {
             setResult(null);
             setError(null);
             setUrlInput('');
+            setHtmlInput('');
           }}
         >
           <span className="brand-mark" aria-hidden="true">
@@ -304,72 +411,152 @@ export default function VdownApp() {
           <span>vdown</span>
         </button>
         <div className="topbar-meta">
-          <span>웹 동영상 추출 도구</span>
+          <button
+            type="button"
+            id="open-bookmarklet-btn"
+            className="topbar-btn"
+            onClick={() => setShowBookmarklet(true)}
+          >
+            <Bookmark size={14} />
+            북마클릿
+          </button>
         </div>
       </header>
 
       <main className="main-container">
         <section className={`hero ${isCompact ? 'compact' : ''}`}>
           <h1 className="hero-title">
-            {isCompact ? '다른 웹사이트 URL 분석' : '웹사이트의 동영상을 찾아 바로 다운로드하세요.'}
+            {isCompact ? '다른 동영상 찾기' : '웹사이트의 동영상을 찾아 바로 다운로드하세요.'}
           </h1>
           <p className="hero-subtitle">
             웹페이지 주소나 직접 미디어 링크를 붙여넣으면 MP4, WebM, MOV, HLS(.m3u8) 영상을
-            자동으로 추출하고 미리보기 및 다운로드를 지원합니다.
+            자동으로 추출합니다. 봇 차단이 있는 사이트는 북마클릿이나 HTML 붙여넣기를 이용해 보세요.
           </p>
 
-          <form className="search-form" onSubmit={handleSubmit}>
-            <Link2 size={18} className="search-icon" aria-hidden="true" />
-            <input
-              id="url-input"
-              type="text"
-              inputMode="url"
-              autoComplete="url"
-              spellCheck={false}
-              className="search-input"
-              placeholder="https://example.com/page-with-video"
-              value={urlInput}
-              onChange={(e) => setUrlInput(e.target.value)}
-              aria-label="동영상을 찾을 웹사이트 URL"
-            />
-            {urlInput && (
-              <button
-                type="button"
-                id="clear-url-btn"
-                className="icon-btn"
-                onClick={() => setUrlInput('')}
-                title="입력 지우기"
-                aria-label="입력 지우기"
-              >
-                <X size={16} />
-              </button>
-            )}
+          <div className="mode-switch" role="tablist" aria-label="분석 모드">
             <button
               type="button"
-              id="paste-url-btn"
-              className="icon-btn"
-              onClick={handlePaste}
-              title="클립보드 붙여넣기"
-              aria-label="클립보드 붙여넣기"
+              id="mode-url-btn"
+              role="tab"
+              aria-selected={inputMode === 'url'}
+              className={`mode-tab ${inputMode === 'url' ? 'active' : ''}`}
+              onClick={() => {
+                setInputMode('url');
+                setError(null);
+              }}
             >
-              <ClipboardPaste size={16} />
+              <Link2 size={14} />
+              URL 분석
             </button>
             <button
-              type="submit"
-              id="extract-btn"
-              className="btn-primary"
-              disabled={loading}
+              type="button"
+              id="mode-html-btn"
+              role="tab"
+              aria-selected={inputMode === 'html'}
+              className={`mode-tab ${inputMode === 'html' ? 'active' : ''}`}
+              onClick={() => {
+                setInputMode('html');
+                setError(null);
+              }}
             >
-              {loading ? (
-                <>
-                  <Loader2 size={16} className="spin" />
-                  분석 중…
-                </>
-              ) : (
-                '동영상 찾기'
-              )}
+              <Code2 size={14} />
+              HTML 붙여넣기
             </button>
-          </form>
+          </div>
+
+          {inputMode === 'url' ? (
+            <form className="search-form" onSubmit={handleUrlSubmit}>
+              <Link2 size={18} className="search-icon" aria-hidden="true" />
+              <input
+                id="url-input"
+                type="text"
+                inputMode="url"
+                autoComplete="url"
+                spellCheck={false}
+                className="search-input"
+                placeholder="https://example.com/page-with-video 또는 .m3u8 / .mp4"
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                aria-label="동영상을 찾을 웹사이트 URL"
+              />
+              {urlInput && (
+                <button
+                  type="button"
+                  id="clear-url-btn"
+                  className="icon-btn"
+                  onClick={() => setUrlInput('')}
+                  title="입력 지우기"
+                  aria-label="입력 지우기"
+                >
+                  <X size={16} />
+                </button>
+              )}
+              <button
+                type="button"
+                id="paste-url-btn"
+                className="icon-btn"
+                onClick={handlePasteUrl}
+                title="클립보드 붙여넣기"
+                aria-label="클립보드 붙여넣기"
+              >
+                <ClipboardPaste size={16} />
+              </button>
+              <button type="submit" id="extract-btn" className="btn-primary" disabled={loading}>
+                {loading ? (
+                  <>
+                    <Loader2 size={16} className="spin" />
+                    분석 중…
+                  </>
+                ) : (
+                  '동영상 찾기'
+                )}
+              </button>
+            </form>
+          ) : (
+            <form className="html-form" onSubmit={handleHtmlSubmit}>
+              <div className="base-url-row">
+                <Link2 size={14} className="search-icon" aria-hidden="true" />
+                <input
+                  id="base-url-input"
+                  type="text"
+                  inputMode="url"
+                  spellCheck={false}
+                  className="base-url-input"
+                  placeholder="기준 페이지 URL (선택, 상대 경로 해석 및 Referer용)"
+                  value={baseUrlInput}
+                  onChange={(e) => setBaseUrlInput(e.target.value)}
+                />
+              </div>
+              <textarea
+                id="html-input"
+                className="html-textarea"
+                spellCheck={false}
+                placeholder="브라우저에서 복사한 HTML 소스(Ctrl+U)나 .mp4 / .m3u8 URL이 포함된 텍스트를 붙여넣으세요…"
+                value={htmlInput}
+                onChange={(e) => setHtmlInput(e.target.value)}
+              />
+              <div className="html-form-footer">
+                <span className="html-form-hint">
+                  봇 차단·로그인 페이지도 본인 브라우저의 HTML 소스를 붙여넣으면 분석할 수 있습니다.
+                </span>
+                <button
+                  type="submit"
+                  id="extract-html-btn"
+                  className="btn-primary"
+                  disabled={loading}
+                >
+                  {loading ? (
+                    <>
+                      <Loader2 size={16} className="spin" />
+                      분석 중…
+                    </>
+                  ) : (
+                    'HTML에서 동영상 찾기'
+                  )}
+                </button>
+              </div>
+            </form>
+          )}
 
           {!isCompact && (
             <>
@@ -384,7 +571,7 @@ export default function VdownApp() {
                 <span>직접 동영상 URL도 바로 붙여넣을 수 있습니다.</span>
               </div>
 
-              {history.length > 0 && (
+              {inputMode === 'url' && history.length > 0 && (
                 <div className="history-row">
                   <span className="history-label">최근 검색</span>
                   {history.map((item) => (
@@ -394,7 +581,7 @@ export default function VdownApp() {
                       className="history-chip"
                       onClick={() => {
                         setUrlInput(item.url);
-                        void runExtract(item.url);
+                        void runExtractUrl(item.url);
                       }}
                       title={item.url}
                     >
@@ -423,10 +610,10 @@ export default function VdownApp() {
                   </p>
                 </div>
                 <div className="cap-item">
-                  <h2 className="cap-title">즉시 미리보기 & 스트리밍</h2>
+                  <h2 className="cap-title">북마클릿 & HTML 분석</h2>
                   <p className="cap-desc">
-                    다운로드 전에 인페이지 플레이어로 영상을 먼저 확인하고, Referer 헤더를 유지해
-                    안정적으로 내려받습니다.
+                    서버에서 막히는 페이지는 브라우저 북마클릿이나 HTML 소스 붙여넣기 모드로 현재
+                    탭의 미디어 주소를 바로 넘겨받을 수 있습니다.
                   </p>
                 </div>
               </div>
@@ -466,14 +653,18 @@ export default function VdownApp() {
                 )}
                 <div className="page-meta-text">
                   <div className="page-title">{result.pageTitle}</div>
-                  <a
-                    href={result.pageUrl}
-                    target="_blank"
-                    rel="noreferrer noopener"
-                    className="page-url"
-                  >
-                    {result.pageUrl}
-                  </a>
+                  {hasRealPageUrl ? (
+                    <a
+                      href={result.pageUrl}
+                      target="_blank"
+                      rel="noreferrer noopener"
+                      className="page-url"
+                    >
+                      {result.pageUrl}
+                    </a>
+                  ) : (
+                    <span className="page-url">직접 붙여넣은 HTML 소스</span>
+                  )}
                 </div>
               </div>
 
@@ -483,15 +674,17 @@ export default function VdownApp() {
                     ? `${result.videos.length}개 동영상 발견`
                     : '직접 파일 없음'}
                 </span>
-                <button
-                  type="button"
-                  id="rescan-btn"
-                  className="btn-secondary"
-                  onClick={() => void runExtract(result.pageUrl)}
-                >
-                  <RotateCw size={14} />
-                  다시 분석
-                </button>
+                {hasRealPageUrl && inputMode === 'url' && (
+                  <button
+                    type="button"
+                    id="rescan-btn"
+                    className="btn-secondary"
+                    onClick={() => void runExtractUrl(result.pageUrl)}
+                  >
+                    <RotateCw size={14} />
+                    다시 분석
+                  </button>
+                )}
               </div>
             </div>
 
@@ -577,7 +770,11 @@ export default function VdownApp() {
                         )}
                         <span className="thumb-play">
                           <span className="thumb-play-circle">
-                            {video.isHls ? <ExternalLink size={15} /> : <Play size={15} fill="white" />}
+                            {video.isHls ? (
+                              <ExternalLink size={15} />
+                            ) : (
+                              <Play size={15} fill="white" />
+                            )}
                           </span>
                         </span>
                         {durationLabel && <span className="thumb-duration">{durationLabel}</span>}
@@ -597,7 +794,9 @@ export default function VdownApp() {
                           {video.resolutionLabel && (
                             <span className="badge">{video.resolutionLabel}</span>
                           )}
-                          {!video.isHls && <span className="badge">{formatBytes(video.sizeBytes)}</span>}
+                          {!video.isHls && (
+                            <span className="badge">{formatBytes(video.sizeBytes)}</span>
+                          )}
                           {video.isHls && bwLabel && <span className="badge">{bwLabel}</span>}
                           <span className="badge source">{getSourceLabel(video.source)}</span>
                         </div>
@@ -680,8 +879,8 @@ export default function VdownApp() {
                 <h3>직접 다운로드 가능한 동영상을 찾지 못했습니다.</h3>
                 <p>
                   동영상이 JavaScript로 동적으로 로드되거나(SPA), 로그인/토큰 인증 또는 DRM 보호가
-                  적용된 페이지일 수 있습니다. 개발자 도구 네트워크 탭에서 찾은{' '}
-                  <code>.mp4</code> 또는 <code>.m3u8</code> 주소를 직접 붙여넣어 보세요.
+                  적용된 페이지일 수 있습니다. 상단의 <strong>북마클릿</strong>이나{' '}
+                  <strong>HTML 붙여넣기</strong> 모드를 이용해 보세요.
                 </p>
               </div>
             )}
@@ -766,6 +965,79 @@ export default function VdownApp() {
                 <ArrowDownToLine size={14} />
                 이 파일 다운로드
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showBookmarklet && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="브라우저 북마클릿"
+          onClick={() => setShowBookmarklet(false)}
+        >
+          <div className="modal-panel" style={{ maxWidth: 620 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title">vdown 브라우저 북마클릿</div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setShowBookmarklet(false)}
+                aria-label="닫기"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p>
+                현재 브라우저 탭에서 이미 재생·로드된 <code>.m3u8</code> / <code>.mp4</code>{' '}
+                주소를 찾아 <code>vdown</code>으로 바로 넘겨줍니다. 서버 봇 차단과 무관하게
+                브라우저가 정상 접속한 페이지에서 사용할 수 있습니다.
+              </p>
+
+              <ol className="bookmarklet-steps">
+                <li>아래 빨간 버튼을 브라우저 <strong>북마크 바</strong>로 드래그하세요.</li>
+                <li>영상이 있는 페이지에서 재생을 시작한 뒤 북마크를 클릭하세요.</li>
+                <li>찾아낸 동영상 URL이 새 탭의 <code>vdown</code>에 자동으로 입력됩니다.</li>
+              </ol>
+
+              <div className="bookmarklet-drag-row">
+                <a
+                  href={bookmarkletHref}
+                  className="bookmarklet-drag-link"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    showToast('이 버튼을 브라우저 북마크 바로 드래그하거나 아래 코드를 복사하세요.');
+                  }}
+                >
+                  <Bookmark size={14} />
+                  vdown 추출
+                </a>
+                <button
+                  type="button"
+                  id="copy-bookmarklet-btn"
+                  className="btn-secondary"
+                  onClick={() => void handleCopyBookmarklet()}
+                >
+                  {copiedBookmarklet ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedBookmarklet ? '복사됨' : '코드 복사'}
+                </button>
+              </div>
+
+              <textarea
+                className="bookmarklet-code"
+                readOnly
+                value={bookmarkletHref}
+                aria-label="북마클릿 코드"
+                onFocus={(e) => e.currentTarget.select()}
+              />
+
+              <p className="bookmarklet-note">
+                참고: 현재 접속 주소(<code>{origin}</code>)를 기준으로 생성됩니다. Vercel 배포
+                후에는 배포된 도메인에서 북마클릿을 다시 등록해 주세요.
+              </p>
             </div>
           </div>
         </div>
