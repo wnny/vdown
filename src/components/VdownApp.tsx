@@ -114,6 +114,7 @@ export default function VdownApp() {
   const [copiedBookmarklet, setCopiedBookmarklet] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [hlsStates, setHlsStates] = useState<Record<string, HlsProgress | 'error' | null>>({});
+  const [hlsModes, setHlsModes] = useState<Record<string, 'direct' | 'proxy'>>({});
 
   const hlsAbortRefs = useRef<Record<string, AbortController>>({});
   const toastTimerRef = useRef<number | null>(null);
@@ -362,6 +363,11 @@ export default function VdownApp() {
       ...prev,
       [video.id]: { completed: 0, total: 1, bytes: 0, mode: 'direct' },
     }));
+    setHlsModes((prev) => {
+      const next = { ...prev };
+      delete next[video.id];
+      return next;
+    });
 
     try {
       const done = await downloadHlsStream({
@@ -371,10 +377,15 @@ export default function VdownApp() {
         signal: controller.signal,
         onProgress: (progress) => {
           setHlsStates((prev) => ({ ...prev, [video.id]: progress }));
+          setHlsModes((prev) =>
+            prev[video.id] === progress.mode ? prev : { ...prev, [video.id]: progress.mode }
+          );
         },
       });
-      const modeLabel = done.mode === 'direct' ? '직접 전송' : '프록시';
-      showToast(`병합 완료 (${modeLabel} · ${formatBytes(done.bytes)}): ${done.filename}`);
+      setHlsModes((prev) => ({ ...prev, [video.id]: done.mode }));
+      const modeLabel =
+        done.mode === 'direct' ? '브라우저 직접 다운로드 (Vercel 0B)' : '프록시 폴백 다운로드';
+      showToast(`${modeLabel} 완료 (${formatBytes(done.bytes)}): ${done.filename}`);
       setHlsStates((prev) => ({ ...prev, [video.id]: null }));
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -829,17 +840,40 @@ export default function VdownApp() {
                           )}
                           {video.isHls && bwLabel && <span className="badge">{bwLabel}</span>}
                           <span className="badge source">{getSourceLabel(video.source)}</span>
+                          {video.isHls && (hlsModes[video.id] || (isHlsDownloading ? hlsState.mode : null)) && (
+                            <span
+                              className={`badge ${
+                                (isHlsDownloading ? hlsState.mode : hlsModes[video.id]) === 'direct'
+                                  ? 'mode-direct'
+                                  : 'mode-proxy'
+                              }`}
+                              title={
+                                (isHlsDownloading ? hlsState.mode : hlsModes[video.id]) === 'direct'
+                                  ? '브라우저가 CDN에서 직접 받아 Vercel 전송량을 소모하지 않습니다.'
+                                  : 'CORS 또는 헤더 제한으로 Vercel 서버 프록시를 경유합니다.'
+                              }
+                            >
+                              {(isHlsDownloading ? hlsState.mode : hlsModes[video.id]) === 'direct'
+                                ? '브라우저 직접 · Vercel 0B'
+                                : '프록시 폴백 · Vercel 경유'}
+                            </span>
+                          )}
                         </div>
 
                         {isHlsDownloading && (
                           <div className="hls-progress">
                             <div className="progress-track">
-                              <div className="progress-fill" style={{ width: `${percent}%` }} />
+                              <div
+                                className={`progress-fill ${hlsState.mode}`}
+                                style={{ width: `${percent}%` }}
+                              />
                             </div>
                             <div className="progress-label">
                               <span>
-                                {hlsState.mode === 'direct' ? '직접 전송' : '프록시'} · 병합 중 (
-                                {hlsState.completed}/{hlsState.total})
+                                {hlsState.mode === 'direct'
+                                  ? '브라우저 직접 다운로드'
+                                  : '프록시 폴백 다운로드'}{' '}
+                                · {hlsState.completed}/{hlsState.total}
                               </span>
                               <span>
                                 {percent}% · {formatBytes(hlsState.bytes)}
