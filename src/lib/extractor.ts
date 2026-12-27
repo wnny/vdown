@@ -378,21 +378,42 @@ function isBotChallengeResponse(response: Response, bodyPreview?: string): boole
   );
 }
 
-export async function extractVideosFromUrl(rawUrl: string): Promise<ExtractResponse> {
+export async function extractVideosFromUrl(
+  rawUrl: string,
+  referer?: string
+): Promise<ExtractResponse> {
   const safeUrl = await assertSafeRemoteUrl(rawUrl);
   safeUrl.hash = '';
   const pageUrl = safeUrl.toString();
   const warnings: string[] = [];
 
+  const requestHeaders: Record<string, string> = {
+    'User-Agent': DEFAULT_USER_AGENT,
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,video/*,*/*;q=0.8',
+    'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
+  };
+
+  let effectiveReferer: string | undefined;
+  if (referer && referer.trim()) {
+    try {
+      const refUrl = new URL(
+        /^https?:\/\//i.test(referer.trim()) ? referer.trim() : `https://${referer.trim()}`
+      );
+      if (refUrl.protocol === 'http:' || refUrl.protocol === 'https:') {
+        effectiveReferer = refUrl.toString();
+        requestHeaders.Referer = refUrl.toString();
+        requestHeaders.Origin = refUrl.origin;
+      }
+    } catch {
+      // ignore invalid referer
+    }
+  }
+
   const response = await fetchWithTimeout(
     pageUrl,
     {
       method: 'GET',
-      headers: {
-        'User-Agent': DEFAULT_USER_AGENT,
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,video/*,*/*;q=0.8',
-        'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
-      },
+      headers: requestHeaders,
     },
     REQUEST_TIMEOUT_MS
   );
@@ -406,6 +427,13 @@ export async function extractVideosFromUrl(rawUrl: string): Promise<ExtractRespo
 
   if (!response.ok) {
     await response.body?.cancel().catch(() => undefined);
+    if (response.status === 403) {
+      throw new Error(
+        effectiveReferer
+          ? '원본 서버가 요청을 거부했습니다 (HTTP 403). 해당 CDN이 서버 IP, 서명 토큰 또는 브라우저 쿠키를 요구할 수 있습니다.'
+          : '웹사이트에 접근할 수 없습니다 (HTTP 403). 직접 미디어 주소(.m3u8/.mp4)인 경우 원본 페이지의 Referer가 필요할 수 있으니 북마클릿 또는 HTML 붙여넣기 모드를 이용해 보세요.'
+      );
+    }
     throw new Error(`웹사이트에 접근할 수 없습니다 (HTTP ${response.status}).`);
   }
 
@@ -427,7 +455,12 @@ export async function extractVideosFromUrl(rawUrl: string): Promise<ExtractRespo
     const candidates: CandidateVideo[] = [];
 
     if (isHls) {
-      const variants = await parseHlsMasterPlaylist(finalUrl, parsed.origin, null, baseTitle);
+      const variants = await parseHlsMasterPlaylist(
+        finalUrl,
+        effectiveReferer || parsed.origin,
+        null,
+        baseTitle
+      );
       if (variants.length > 0) {
         candidates.push(...variants);
       }

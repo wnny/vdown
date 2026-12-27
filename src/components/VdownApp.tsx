@@ -163,7 +163,7 @@ export default function VdownApp() {
   }, []);
 
   const runExtractUrl = useCallback(
-    async (targetUrl: string) => {
+    async (targetUrl: string, refererOverride?: string) => {
       const trimmed = targetUrl.trim();
       if (!trimmed) {
         setError('분석할 웹사이트 또는 동영상 URL을 입력해 주세요.');
@@ -178,7 +178,10 @@ export default function VdownApp() {
         const res = await fetch('/api/extract', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: trimmed }),
+          body: JSON.stringify({
+            url: trimmed,
+            referer: refererOverride?.trim() || undefined,
+          }),
         });
 
         const data = (await res.json()) as ExtractResponse & { error?: string };
@@ -188,6 +191,9 @@ export default function VdownApp() {
 
         setResult(data);
         setUrlInput(data.pageUrl);
+        if (refererOverride?.trim()) {
+          setBaseUrlInput(refererOverride.trim());
+        }
         saveHistory({
           url: data.pageUrl,
           title: data.pageTitle || getHostname(data.pageUrl),
@@ -263,7 +269,8 @@ export default function VdownApp() {
       const timer = window.setTimeout(() => {
         setInputMode('url');
         setUrlInput(initialUrl.trim());
-        void runExtractUrl(initialUrl.trim());
+        if (refUrl) setBaseUrlInput(refUrl);
+        void runExtractUrl(initialUrl.trim(), refUrl);
       }, 0);
       return () => window.clearTimeout(timer);
     }
@@ -315,14 +322,20 @@ export default function VdownApp() {
     }
   };
 
+  const getEffectiveReferer = (fallbackUrl: string): string => {
+    const trimmedRef = baseUrlInput.trim();
+    if (trimmedRef) return trimmedRef;
+    if (result?.pageUrl && result.pageUrl !== 'https://example.invalid') {
+      return result.pageUrl;
+    }
+    return fallbackUrl;
+  };
+
   const handleDirectDownload = (video: VideoItem) => {
     const params = new URLSearchParams({
       url: video.url,
       filename: video.filename,
-      referer:
-        result?.pageUrl && result.pageUrl !== 'https://example.invalid'
-          ? result.pageUrl
-          : video.url,
+      referer: getEffectiveReferer(video.url),
     });
     const downloadUrl = `/api/download?${params.toString()}`;
     const anchor = document.createElement('a');
@@ -353,10 +366,7 @@ export default function VdownApp() {
     try {
       const done = await downloadHlsStream({
         playlistUrl: video.url,
-        referer:
-          result?.pageUrl && result.pageUrl !== 'https://example.invalid'
-            ? result.pageUrl
-            : video.url,
+        referer: getEffectiveReferer(video.url),
         filename: video.filename,
         signal: controller.signal,
         onProgress: (progress) => {
@@ -394,15 +404,18 @@ export default function VdownApp() {
 
   const previewSrc = useMemo(() => {
     if (!previewVideo) return '';
+    const trimmedRef = baseUrlInput.trim();
+    const referer =
+      trimmedRef ||
+      (result?.pageUrl && result.pageUrl !== 'https://example.invalid'
+        ? result.pageUrl
+        : previewVideo.url);
     const params = new URLSearchParams({
       url: previewVideo.url,
-      referer:
-        result?.pageUrl && result.pageUrl !== 'https://example.invalid'
-          ? result.pageUrl
-          : previewVideo.url,
+      referer,
     });
     return `/api/proxy?${params.toString()}`;
-  }, [previewVideo, result]);
+  }, [previewVideo, result, baseUrlInput]);
 
   const isCompact = Boolean(result || loading);
   const hasRealPageUrl = Boolean(result && result.pageUrl !== 'https://example.invalid');

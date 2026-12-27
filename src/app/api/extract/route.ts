@@ -9,6 +9,7 @@ export async function POST(request: NextRequest) {
   try {
     const body = (await request.json().catch(() => null)) as {
       url?: unknown;
+      referer?: unknown;
       html?: unknown;
       baseUrl?: unknown;
     } | null;
@@ -34,7 +35,8 @@ export async function POST(request: NextRequest) {
     }
 
     const normalizedUrl = normalizeInputUrl(body.url);
-    const result = await extractVideosFromUrl(normalizedUrl);
+    const referer = typeof body.referer === 'string' ? body.referer : undefined;
+    const result = await extractVideosFromUrl(normalizedUrl, referer);
     return NextResponse.json(result, { status: 200 });
   } catch (err) {
     const message =

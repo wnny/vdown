@@ -27,11 +27,14 @@ export async function GET(request: NextRequest) {
       try {
         const refUrl = new URL(refererParam);
         headers.Referer = refUrl.toString();
+        headers.Origin = refUrl.origin;
       } catch {
         headers.Referer = safeTarget.origin;
+        headers.Origin = safeTarget.origin;
       }
     } else {
       headers.Referer = safeTarget.origin;
+      headers.Origin = safeTarget.origin;
     }
 
     const upstream = await fetch(safeTarget.toString(), {
