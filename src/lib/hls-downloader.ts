@@ -2,6 +2,7 @@ export interface HlsProgress {
   completed: number;
   total: number;
   bytes: number;
+  mode: 'direct' | 'proxy';
 }
 
 function buildProxyUrl(url: string, referer: string): string {
@@ -19,11 +20,46 @@ export async function downloadHlsStream(options: {
   filename: string;
   signal?: AbortSignal;
   onProgress?: (progress: HlsProgress) => void;
-}): Promise<{ filename: string; bytes: number; segmentCount: number }> {
+}): Promise<{ filename: string; bytes: number; segmentCount: number; mode: 'direct' | 'proxy' }> {
   const { playlistUrl, referer, filename, signal, onProgress } = options;
 
+  let mode: 'direct' | 'proxy' = 'direct';
+
+  const smartFetch = async (url: string): Promise<Response> => {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    if (mode === 'direct') {
+      try {
+        const directRes = await fetch(url, { signal, mode: 'cors' });
+        if (directRes.ok) {
+          return directRes;
+        }
+        // If CDN requires Referer/Origin (e.g. 403/401), switch to proxy
+        mode = 'proxy';
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw err;
+        }
+        // Likely CORS block or network restriction; switch to proxy for all remaining requests
+        mode = 'proxy';
+      }
+    }
+
+    return fetch(buildProxyUrl(url, referer), { signal });
+  };
+
+  const fetchText = async (url: string): Promise<string> => {
+    const res = await smartFetch(url);
+    if (!res.ok) {
+      throw new Error(`플레이리스트를 가져올 수 없습니다 (HTTP ${res.status}).`);
+    }
+    return res.text();
+  };
+
   let currentPlaylistUrl = playlistUrl;
-  let playlistText = await fetchText(buildProxyUrl(currentPlaylistUrl, referer), signal);
+  let playlistText = await fetchText(currentPlaylistUrl);
 
   if (!playlistText.includes('#EXTM3U')) {
     throw new Error('유효한 HLS(.m3u8) 플레이리스트가 아닙니다.');
@@ -51,7 +87,7 @@ export async function downloadHlsStream(options: {
     }
 
     currentPlaylistUrl = bestUrl;
-    playlistText = await fetchText(buildProxyUrl(currentPlaylistUrl, referer), signal);
+    playlistText = await fetchText(currentPlaylistUrl);
   }
 
   // Check encryption
@@ -89,7 +125,18 @@ export async function downloadHlsStream(options: {
   let nextIndex = 0;
   const concurrency = Math.min(4, allUrls.length);
 
-  onProgress?.({ completed: 0, total: allUrls.length, bytes: 0 });
+  // Probe the first segment sequentially to decide direct vs proxy once
+  // before launching concurrent workers.
+  const firstRes = await smartFetch(allUrls[0]);
+  if (!firstRes.ok) {
+    throw new Error(`세그먼트 #1 다운로드 실패 (HTTP ${firstRes.status})`);
+  }
+  const firstBuf = await firstRes.arrayBuffer();
+  buffers[0] = firstBuf;
+  completed = 1;
+  totalBytes = firstBuf.byteLength;
+  nextIndex = 1;
+  onProgress?.({ completed, total: allUrls.length, bytes: totalBytes, mode });
 
   async function worker() {
     while (true) {
@@ -100,7 +147,7 @@ export async function downloadHlsStream(options: {
         throw new DOMException('Aborted', 'AbortError');
       }
 
-      const res = await fetch(buildProxyUrl(allUrls[idx], referer), { signal });
+      const res = await smartFetch(allUrls[idx]);
       if (!res.ok) {
         throw new Error(`세그먼트 #${idx + 1} 다운로드 실패 (HTTP ${res.status})`);
       }
@@ -108,11 +155,13 @@ export async function downloadHlsStream(options: {
       buffers[idx] = buf;
       completed += 1;
       totalBytes += buf.byteLength;
-      onProgress?.({ completed, total: allUrls.length, bytes: totalBytes });
+      onProgress?.({ completed, total: allUrls.length, bytes: totalBytes, mode });
     }
   }
 
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  if (allUrls.length > 1) {
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  }
 
   const baseName = filename.replace(/\.(m3u8|ts|mp4)$/i, '') || 'video';
   const finalExt = isFmp4 ? 'mp4' : 'ts';
@@ -129,13 +178,5 @@ export async function downloadHlsStream(options: {
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
 
-  return { filename: finalFilename, bytes: totalBytes, segmentCount: allUrls.length };
-}
-
-async function fetchText(url: string, signal?: AbortSignal): Promise<string> {
-  const res = await fetch(url, { signal });
-  if (!res.ok) {
-    throw new Error(`플레이리스트를 가져올 수 없습니다 (HTTP ${res.status}).`);
-  }
-  return res.text();
+  return { filename: finalFilename, bytes: totalBytes, segmentCount: allUrls.length, mode };
 }
