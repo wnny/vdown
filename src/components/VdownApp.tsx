@@ -90,7 +90,7 @@ function getServerHistorySnapshot(): HistoryEntry[] {
 
 function buildBookmarkletCode(origin: string): string {
   const safeOrigin = origin.replace(/\/+$/, '');
-  const script = `(()=>{const u=new Set(),re=/\\.(m3u8|mp4|webm|mov|m4v)(\\?|$)/i;document.querySelectorAll('video,video source,a[href]').forEach(el=>{const s=el.currentSrc||el.src||el.href;if(s&&/^https?:/i.test(s)&&re.test(s))u.add(s)});performance.getEntriesByType('resource').forEach(e=>{if(e.name&&/^https?:/i.test(e.name)&&re.test(e.name))u.add(e.name)});const list=[...u];if(!list.length){alert('현재 페이지에서 로드된 동영상(.m3u8/.mp4)을 찾지 못했습니다.');return}const pick=list.length===1?list[0]:prompt('vdown으로 보낼 영상 URL을 선택/복사하세요 (총 '+list.length+'개):\\n\\n'+list.map((v,i)=>(i+1)+'. '+v).join('\\n'),list[0]);if(pick&&/^https?:/i.test(pick.trim())){window.open('${safeOrigin}/?url='+encodeURIComponent(pick.trim()),'_blank','noopener')}})()`;
+  const script = `(()=>{const u=new Set(),re=/\\.(m3u8|mp4|webm|mov|m4v)(\\?|$)/i;document.querySelectorAll('video,video source,a[href]').forEach(el=>{const s=el.currentSrc||el.src||el.href;if(s&&/^https?:/i.test(s)&&re.test(s))u.add(s)});performance.getEntriesByType('resource').forEach(e=>{if(e.name&&/^https?:/i.test(e.name)&&re.test(e.name))u.add(e.name)});const list=[...u].sort((a,b)=>((/master|playlist/i.test(b)?1:0)-(/master|playlist/i.test(a)?1:0))).slice(0,15);if(!list.length){alert('현재 페이지에서 로드된 동영상(.m3u8/.mp4)을 찾지 못했습니다.');return}const ref=encodeURIComponent(location.href);const target=list.length===1?'${safeOrigin}/?url='+encodeURIComponent(list[0])+'&ref='+ref:'${safeOrigin}/?urls='+encodeURIComponent(list.join('\\n'))+'&ref='+ref;window.open(target,'_blank','noopener')})()`;
   return `javascript:${encodeURIComponent(script)}`;
 }
 
@@ -202,47 +202,63 @@ export default function VdownApp() {
     [saveHistory]
   );
 
-  const runExtractHtml = useCallback(async () => {
-    const trimmed = htmlInput.trim();
-    if (!trimmed) {
-      setError('분석할 HTML 소스 또는 미디어 URL이 포함된 텍스트를 붙여넣어 주세요.');
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-    setFilter('all');
-
-    try {
-      const res = await fetch('/api/extract', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          html: trimmed,
-          baseUrl: baseUrlInput.trim() || undefined,
-        }),
-      });
-
-      const data = (await res.json()) as ExtractResponse & { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || 'HTML을 분석하는 중 오류가 발생했습니다.');
+  const runExtractHtml = useCallback(
+    async (htmlOverride?: string, baseUrlOverride?: string) => {
+      const trimmed = (htmlOverride ?? htmlInput).trim();
+      if (!trimmed) {
+        setError('분석할 HTML 소스 또는 미디어 URL이 포함된 텍스트를 붙여넣어 주세요.');
+        return;
       }
 
-      setResult(data);
-    } catch (err) {
-      setResult(null);
-      setError(err instanceof Error ? err.message : 'HTML 분석에 실패했습니다.');
-    } finally {
-      setLoading(false);
-    }
-  }, [htmlInput, baseUrlInput]);
+      setLoading(true);
+      setError(null);
+      setFilter('all');
 
-  // Auto-extract if opened via bookmarklet (?url=...)
+      try {
+        const res = await fetch('/api/extract', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            html: trimmed,
+            baseUrl: (baseUrlOverride ?? baseUrlInput).trim() || undefined,
+          }),
+        });
+
+        const data = (await res.json()) as ExtractResponse & { error?: string };
+        if (!res.ok) {
+          throw new Error(data.error || 'HTML을 분석하는 중 오류가 발생했습니다.');
+        }
+
+        setResult(data);
+      } catch (err) {
+        setResult(null);
+        setError(err instanceof Error ? err.message : 'HTML 분석에 실패했습니다.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [htmlInput, baseUrlInput]
+  );
+
+  // Auto-extract if opened via bookmarklet (?url=... or ?urls=...)
   useEffect(() => {
     if (initialQueryHandledRef.current) return;
     initialQueryHandledRef.current = true;
     const params = new URLSearchParams(window.location.search);
+    const initialUrls = params.get('urls');
     const initialUrl = params.get('url');
+    const refUrl = params.get('ref') || undefined;
+
+    if (initialUrls && initialUrls.trim()) {
+      const timer = window.setTimeout(() => {
+        setInputMode('html');
+        setHtmlInput(initialUrls.trim());
+        if (refUrl) setBaseUrlInput(refUrl);
+        void runExtractHtml(initialUrls.trim(), refUrl);
+      }, 0);
+      return () => window.clearTimeout(timer);
+    }
+
     if (initialUrl && initialUrl.trim()) {
       const timer = window.setTimeout(() => {
         setInputMode('url');
@@ -251,7 +267,7 @@ export default function VdownApp() {
       }, 0);
       return () => window.clearTimeout(timer);
     }
-  }, [runExtractUrl]);
+  }, [runExtractUrl, runExtractHtml]);
 
   const handleUrlSubmit = (e: React.FormEvent) => {
     e.preventDefault();
